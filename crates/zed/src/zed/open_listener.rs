@@ -19,6 +19,7 @@ use git_ui_core::file_diff_view::FileDiffView;
 use gpui::{App, AsyncApp, AsyncWindowContext, Entity, Global, TaskExt, WindowHandle};
 use onboarding::FIRST_OPEN;
 use onboarding::show_onboarding_view;
+use project_panel::ProjectPanel;
 use recent_projects::{RemoteSettings, navigate_to_positions, open_remote_project};
 use remote::{RemoteConnectionOptions, WslConnectionOptions};
 use settings::Settings;
@@ -1049,6 +1050,7 @@ async fn show_branch_diff(
         if repo.is_none() {
             anyhow::bail!("{} is not in a git repository", path.display());
         }
+        workspace.open_panel::<ProjectPanel>(window, cx);
         workspace.reveal_panel::<GitPanel>(window, cx);
         workspace
             .panel::<GitPanel>(cx)
