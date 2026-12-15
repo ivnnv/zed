@@ -13,7 +13,7 @@ use crate::completions::Shell;
 
 use anyhow::{Context as _, Result};
 use clap::{CommandFactory, Parser};
-use cli::{CliRequest, CliResponse, IpcHandshake, ipc::IpcOneShotServer};
+use cli::{BranchDiffBase, CliRequest, CliResponse, IpcHandshake, ipc::IpcOneShotServer};
 use parking_lot::Mutex;
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -138,6 +138,18 @@ struct Args {
     /// configuration is found in the project directory.
     #[arg(long)]
     dev_container: bool,
+    /// Show the changes on the current branch since BASE (e.g. `--branch-diff=origin/main`),
+    /// or since the default branch when BASE is omitted: the git panel lists them and a
+    /// branch diff opens. Opens the current directory when no path is given.
+    #[arg(
+        long,
+        value_name = "BASE",
+        num_args = 0..=1,
+        require_equals = true,
+        value_parser = parse_branch_diff_base,
+        conflicts_with = "diff"
+    )]
+    branch_diff: Option<Option<String>>,
     /// Pairs of file paths to diff. Can be specified multiple times.
     /// When directories are provided, recurses into them and shows all changed files in a single multi-diff view.
     #[arg(long, action = clap::ArgAction::Append, num_args = 2, value_names = ["OLD_PATH", "NEW_PATH"], value_hint = clap::ValueHint::AnyPath)]
@@ -157,6 +169,16 @@ struct Args {
     /// by having Zed act like netcat communicating over a Unix socket.
     #[arg(long, hide = true)]
     askpass: Option<String>,
+}
+
+fn parse_branch_diff_base(base_ref: &str) -> Result<String, String> {
+    if base_ref.trim().is_empty() {
+        return Err("BASE can't be empty; omit `=BASE` to use the default branch".to_string());
+    }
+    if base_ref.starts_with('-') {
+        return Err(format!("BASE can't start with '-': {base_ref}"));
+    }
+    Ok(base_ref.to_string())
 }
 
 /// Returns whether a `--diff` argument refers to an existing path, allowing a
@@ -383,6 +405,29 @@ mod tests {
         })
         .unwrap();
         assert_eq!(result, expected);
+    }
+
+    #[test]
+    fn test_parse_branch_diff() {
+        let parse = |args: &[&str]| {
+            Args::try_parse_from(std::iter::once("zed").chain(args.iter().copied()))
+        };
+
+        let args = parse(&["--branch-diff=origin/main", "."]).unwrap();
+        assert_eq!(args.branch_diff, Some(Some("origin/main".to_string())));
+        assert_eq!(args.paths_with_position, ["."]);
+
+        let args = parse(&["--branch-diff", "."]).unwrap();
+        assert_eq!(args.branch_diff, Some(None));
+        assert_eq!(args.paths_with_position, ["."]);
+
+        let args = parse(&["--branch-diff"]).unwrap();
+        assert_eq!(args.branch_diff, Some(None));
+        assert!(args.paths_with_position.is_empty());
+
+        assert!(parse(&["--branch-diff="]).is_err());
+        assert!(parse(&["--branch-diff=-p"]).is_err());
+        assert!(parse(&["--branch-diff", "--diff", "a", "b"]).is_err());
     }
 }
 
@@ -689,6 +734,10 @@ fn run() -> Result<()> {
                     user_data_dir: user_data_dir_for_thread,
                     dev_container: args.dev_container,
                     cwd: env::current_dir().ok(),
+                    branch_diff: args.branch_diff.map(|base| match base {
+                        Some(base_ref) => BranchDiffBase::Ref(base_ref),
+                        None => BranchDiffBase::DefaultBranch,
+                    }),
                 };
 
                 tx.send(if args.debug_state {

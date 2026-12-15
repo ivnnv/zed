@@ -106,6 +106,15 @@ zed --diff file1.txt file2.txt
 zed --diff old.rs new.rs --diff old2.rs new2.rs
 ```
 
+### `--branch-diff[=<BASE>]`
+
+Open a project with its changes since `BASE` in the git panel, and open their branch diff. Without `BASE`, compares against the repository's default branch. Without a path, opens the current directory:
+
+```sh
+zed --branch-diff
+zed --branch-diff=origin/main ~/projects/my-project
+```
+
 ### `--foreground`
 
 Run Zed in the foreground, keeping the terminal attached. Useful for debugging:
