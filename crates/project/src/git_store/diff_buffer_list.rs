@@ -66,10 +66,16 @@ impl DiffBufferList {
         cx: &mut Context<Self>,
     ) -> Self {
         let repo = repo.or_else(|| git_store.read(cx).active_repository());
-        let git_store_subscription = cx.subscribe(&git_store, move |this, _, event, cx| {
+        let git_store_subscription = cx.subscribe(&git_store, move |this, git_store, event, cx| {
             let should_update = match event {
                 GitStoreEvent::ActiveRepositoryChanged(new_repo_id) => {
-                    this.repo.is_none() && new_repo_id.is_some()
+                    let adopt_repo = this.repo.is_none() && new_repo_id.is_some();
+                    if adopt_repo {
+                        // Set now rather than on the next reload, so a branch diff tab
+                        // restored before its repository loaded is found by its repository.
+                        this.repo = git_store.read(cx).active_repository();
+                    }
+                    adopt_repo
                 }
                 GitStoreEvent::RepositoryUpdated(
                     event_repo_id,

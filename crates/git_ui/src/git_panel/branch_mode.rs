@@ -213,7 +213,7 @@ impl GitPanel {
         );
     }
 
-    pub(super) fn show_branch_changes_and_open_diff(
+    pub fn show_branch_changes_and_open_diff(
         &mut self,
         window: &mut Window,
         cx: &mut Context<Self>,
@@ -281,10 +281,6 @@ impl GitPanel {
         }
     }
 
-    pub fn has_active_repository(&self) -> bool {
-        self.active_repository.is_some()
-    }
-
     /// Lists the changes since `base_ref` and opens their branch diff, as
     /// picking that base and then "View Diff" would.
     pub fn show_branch_diff_since(
@@ -293,6 +289,9 @@ impl GitPanel {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.active_repository.is_none() {
+            return;
+        }
         self.show_branch_changes_since(base_ref, window, cx);
         self.open_branch_diff(None, window, cx);
     }

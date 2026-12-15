@@ -52,6 +52,13 @@ pub enum CliBehaviorSetting {
     NewWindow,
 }
 
+/// What `--branch-diff` compares the current branch against.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum BranchDiffBase {
+    DefaultBranch,
+    Ref(String),
+}
+
 #[derive(Debug, Serialize, Deserialize)]
 pub enum CliRequest {
     Open {
@@ -69,7 +76,7 @@ pub enum CliRequest {
         #[serde(default)]
         cwd: Option<PathBuf>,
         #[serde(default)]
-        branch_diff_base: Option<String>,
+        branch_diff: Option<BranchDiffBase>,
     },
     SetOpenBehavior {
         behavior: CliBehaviorSetting,
