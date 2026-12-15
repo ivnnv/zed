@@ -2,7 +2,7 @@ use crate::handle_open_request;
 use crate::restore_or_create_workspace;
 use agent_ui::ExternalSourcePrompt;
 use anyhow::{Context as _, Result, anyhow};
-use cli::{CliRequest, CliResponse, CliResponseSink};
+use cli::{BranchDiffBase, CliRequest, CliResponse, CliResponseSink};
 use cli::{IpcHandshake, ipc};
 use client::{ZedLink, parse_zed_link};
 use db::kvp::KeyValueStore;
@@ -13,13 +13,12 @@ use futures::channel::{mpsc, oneshot};
 use futures::future;
 
 use futures::{FutureExt, StreamExt};
+use git_ui::git_panel::GitPanel;
 use git_ui::multi_diff_view::MultiDiffView;
 use git_ui_core::file_diff_view::FileDiffView;
-use git_ui::git_panel::GitPanel;
-use gpui::{App, AsyncApp, Global, TaskExt, WeakEntity, Window, WindowHandle};
+use gpui::{App, AsyncApp, AsyncWindowContext, Entity, Global, TaskExt, WindowHandle};
 use onboarding::FIRST_OPEN;
 use onboarding::show_onboarding_view;
-use project_panel::ProjectPanel;
 use recent_projects::{RemoteSettings, navigate_to_positions, open_remote_project};
 use remote::{RemoteConnectionOptions, WslConnectionOptions};
 use settings::Settings;
@@ -488,6 +487,7 @@ pub async fn open_paths_with_positions(
     cx: &mut AsyncApp,
 ) -> Result<(
     WindowHandle<MultiWorkspace>,
+    Entity<Workspace>,
     Vec<Option<Result<Box<dyn ItemHandle>>>>,
 )> {
     let paths = path_positions
@@ -497,8 +497,8 @@ pub async fn open_paths_with_positions(
 
     let OpenResult {
         window: multi_workspace,
+        workspace,
         opened_items: mut items,
-        ..
     } = cx
         .update(|cx| workspace::open_paths(&paths, app_state.clone(), open_options, cx))
         .await?;
@@ -587,7 +587,7 @@ pub async fn open_paths_with_positions(
         .collect::<Vec<_>>();
     navigate_to_positions(&multi_workspace, items_for_navigation, path_positions, cx);
 
-    Ok((multi_workspace, items))
+    Ok((multi_workspace, workspace, items))
 }
 
 pub async fn handle_cli_connection(
@@ -613,7 +613,7 @@ pub async fn handle_cli_request(
     match request {
         CliRequest::Open {
             urls,
-            paths,
+            mut paths,
             diff_paths,
             diff_all,
             wait,
@@ -623,8 +623,33 @@ pub async fn handle_cli_request(
             user_data_dir: _,
             dev_container,
             cwd,
-            branch_diff_base,
+            branch_diff,
         } => {
+            if branch_diff.is_some() {
+                let error = if !urls.is_empty() {
+                    Some("--branch-diff only opens local paths")
+                } else if paths.is_empty() {
+                    match &cwd {
+                        Some(cwd) => {
+                            paths.push(cwd.to_string_lossy().into_owned());
+                            None
+                        }
+                        None => Some("--branch-diff needs a path to open"),
+                    }
+                } else {
+                    None
+                };
+                if let Some(error) = error {
+                    responses
+                        .send(CliResponse::Stderr {
+                            message: error.to_string(),
+                        })
+                        .log_err();
+                    responses.send(CliResponse::Exit { status: 1 }).log_err();
+                    return;
+                }
+            }
+
             if !urls.is_empty() {
                 cx.update(|cx| {
                     match OpenRequest::parse(
@@ -693,7 +718,7 @@ pub async fn handle_cli_request(
                 app_state.clone(),
                 env,
                 cwd,
-                branch_diff_base,
+                branch_diff,
                 cx,
             )
             .await;
@@ -882,7 +907,7 @@ async fn open_workspaces(
     app_state: Arc<AppState>,
     env: Option<collections::HashMap<String, String>>,
     cwd: Option<PathBuf>,
-    branch_diff_base: Option<String>,
+    branch_diff: Option<BranchDiffBase>,
     cx: &mut AsyncApp,
 ) -> Result<()> {
     if paths.is_empty()
@@ -950,7 +975,7 @@ async fn open_workspaces(
                     diff_all,
                     open_options,
                     cwd.clone(),
-                    branch_diff_base.clone(),
+                    branch_diff.clone(),
                     responses,
                     &app_state,
                     cx,
@@ -990,45 +1015,55 @@ async fn open_workspaces(
     Ok(())
 }
 
-/// Panels load, and the git panel finds the repository, only after the window
-/// opens, so this waits for both before showing the changes.
-fn show_branch_changes_on_open(
-    workspace: WeakEntity<Workspace>,
-    base_ref: SharedString,
-    window: &mut Window,
-    cx: &mut App,
-) {
-    window
-        .spawn(cx, async move |cx| {
-            for _ in 0..BRANCH_DIFF_ON_OPEN_ATTEMPTS {
-                let ready_git_panel = workspace.update_in(cx, |workspace, window, cx| {
-                    let git_panel = workspace.panel::<GitPanel>(cx)?;
-                    if !git_panel.read(cx).has_active_repository() {
-                        return None;
-                    }
-                    workspace.open_panel::<ProjectPanel>(window, cx);
-                    workspace.focus_panel::<GitPanel>(window, cx);
-                    Some(git_panel)
-                })?;
-                // Showing the diff reads the workspace, so it can't run inside
-                // the workspace update above.
-                if let Some(git_panel) = ready_git_panel {
-                    git_panel.update_in(cx, |git_panel, window, cx| {
-                        git_panel.show_branch_diff_since(base_ref.clone(), window, cx)
-                    })?;
-                    return anyhow::Ok(());
-                }
-                cx.background_executor()
-                    .timer(BRANCH_DIFF_ON_OPEN_INTERVAL)
-                    .await;
-            }
-            Err(anyhow!("found no git repository to show the changes since {base_ref}"))
+/// Lists the changes since `base` in the git panel and opens their branch
+/// diff, for the repository containing `path`.
+async fn show_branch_diff(
+    workspace: Entity<Workspace>,
+    path: PathBuf,
+    base: BranchDiffBase,
+    cx: &mut AsyncWindowContext,
+) -> Result<()> {
+    let panels_task = workspace.update(cx, |workspace, _| workspace.take_panels_task());
+    if let Some(task) = panels_task {
+        task.await.log_err();
+    }
+    workspace
+        .update(cx, |workspace, cx| {
+            workspace.project().read(cx).wait_for_initial_scan(cx)
         })
-        .detach_and_log_err(cx);
-}
+        .await;
 
-const BRANCH_DIFF_ON_OPEN_ATTEMPTS: usize = 100;
-const BRANCH_DIFF_ON_OPEN_INTERVAL: Duration = Duration::from_millis(100);
+    let git_panel = workspace.update_in(cx, |workspace, window, cx| {
+        let project = workspace.project().read(cx);
+        let git_store = project.git_store().clone();
+        let repo = project
+            .find_project_path(&path, cx)
+            .and_then(|project_path| {
+                git_store.update(cx, |git_store, cx| {
+                    let (repo, _) =
+                        git_store.repository_and_path_for_project_path(&project_path, cx)?;
+                    git_store.set_active_repo_for_path(&project_path, cx);
+                    Some(repo)
+                })
+            });
+        if repo.is_none() {
+            anyhow::bail!("{} is not in a git repository", path.display());
+        }
+        workspace.reveal_panel::<GitPanel>(window, cx);
+        workspace
+            .panel::<GitPanel>(cx)
+            .context("the git panel is not available")
+    })??;
+
+    // Showing the diff reads the workspace, so it can't run inside the
+    // workspace update above.
+    git_panel.update_in(cx, |git_panel, window, cx| match base {
+        BranchDiffBase::DefaultBranch => git_panel.show_branch_changes_and_open_diff(window, cx),
+        BranchDiffBase::Ref(base_ref) => {
+            git_panel.show_branch_diff_since(base_ref.into(), window, cx)
+        }
+    })
+}
 
 async fn open_local_workspace(
     mut workspace_paths: Vec<String>,
@@ -1036,7 +1071,7 @@ async fn open_local_workspace(
     diff_all: bool,
     open_options: workspace::OpenOptions,
     cwd: Option<PathBuf>,
-    branch_diff_base: Option<String>,
+    branch_diff: Option<BranchDiffBase>,
     responses: &dyn CliResponseSink,
     app_state: &Arc<AppState>,
     cx: &mut AsyncApp,
@@ -1069,7 +1104,7 @@ async fn open_local_workspace(
     let paths_with_position =
         derive_paths_with_position(app_state.fs.as_ref(), workspace_paths).await;
 
-    let (workspace, items) = match open_paths_with_positions(
+    let (window, workspace, items) = match open_paths_with_positions(
         &paths_with_position,
         &diff_paths,
         diff_all,
@@ -1096,16 +1131,29 @@ async fn open_local_workspace(
         }
     };
 
-    if let Some(base_ref) = branch_diff_base {
-        workspace
-            .update(cx, |multi_workspace, window, cx| {
-                let workspace = multi_workspace.workspace().downgrade();
-                show_branch_changes_on_open(workspace, base_ref.into(), window, cx);
+    let mut errored = false;
+    if let Some(base) = branch_diff
+        && let Some(path) = paths_with_position.first().map(|path| path.path.clone())
+    {
+        let shown = match window.update(cx, |_, window, cx| {
+            window.spawn(cx, async move |cx| {
+                show_branch_diff(workspace.clone(), path, base, cx).await
             })
-            .log_err();
+        }) {
+            Ok(task) => task.await,
+            Err(error) => Err(error),
+        };
+        if let Err(error) = shown {
+            log::error!("failed to show the branch diff: {error:#}");
+            responses
+                .send(CliResponse::Stderr {
+                    message: format!("{error:#}"),
+                })
+                .log_err();
+            errored = true;
+        }
     }
 
-    let mut errored = false;
     let mut item_release_futures = Vec::new();
     let mut subscriptions = Vec::new();
     // If --wait flag is used with no paths, or a directory, then wait until
@@ -1124,7 +1172,7 @@ async fn open_local_workspace(
         if wait_for_window_close {
             let (release_tx, release_rx) = oneshot::channel();
             item_release_futures.push(release_rx);
-            subscriptions.push(workspace.update(cx, |_, _, cx| {
+            subscriptions.push(window.update(cx, |_, _, cx| {
                 cx.on_release(move |_, _| {
                     let _ = release_tx.send(());
                 })
@@ -1240,7 +1288,7 @@ mod tests {
     use session::Session;
     use std::{path::Path, sync::Arc, task::Poll};
     use util::path;
-    use workspace::{AppState, MultiWorkspace, Workspace};
+    use workspace::{AppState, MultiWorkspace, Workspace, item::Item as _};
 
     struct DiscardResponseSink;
 
@@ -2849,6 +2897,156 @@ mod tests {
             .unwrap();
     }
 
+    async fn insert_git_repo(app_state: &Arc<AppState>, root: &str) {
+        let fs = app_state.fs.as_fake();
+        fs.insert_tree(root, json!({ ".git": {}, "a.txt": "A2" }))
+            .await;
+        let dot_git = Path::new(root).join(".git");
+        fs.set_head_and_index_for_repo(&dot_git, &[("a.txt", "A2".into())]);
+        fs.set_merge_base_content_for_repo(&dot_git, &[("a.txt", "A1".into())]);
+    }
+
+    async fn open_with_branch_diff(
+        paths: Vec<String>,
+        base: BranchDiffBase,
+        app_state: &Arc<AppState>,
+        cx: &mut TestAppContext,
+    ) -> bool {
+        let errored = cx
+            .spawn({
+                let app_state = app_state.clone();
+                |mut cx| async move {
+                    open_local_workspace(
+                        paths,
+                        vec![],
+                        false,
+                        workspace::OpenOptions::default(),
+                        None,
+                        Some(base),
+                        &DiscardResponseSink,
+                        &app_state,
+                        &mut cx,
+                    )
+                    .await
+                }
+            })
+            .await;
+        cx.run_until_parked();
+        errored
+    }
+
+    fn branch_diff_tabs(cx: &mut TestAppContext) -> Vec<String> {
+        let multi_workspace = cx.update(|cx| cx.windows()[0].downcast::<MultiWorkspace>().unwrap());
+        multi_workspace
+            .read_with(cx, |multi_workspace, cx| {
+                multi_workspace
+                    .workspace()
+                    .read(cx)
+                    .items_of_type::<git_ui::branch_diff::BranchDiff>(cx)
+                    .map(|item| item.read(cx).tab_content_text(0, cx).to_string())
+                    .collect()
+            })
+            .unwrap()
+    }
+
+    fn active_repo_path(cx: &mut TestAppContext) -> Option<PathBuf> {
+        let multi_workspace = cx.update(|cx| cx.windows()[0].downcast::<MultiWorkspace>().unwrap());
+        multi_workspace
+            .read_with(cx, |multi_workspace, cx| {
+                let project = multi_workspace.workspace().read(cx).project().read(cx);
+                project
+                    .active_repository(cx)
+                    .map(|repo| repo.read(cx).work_directory_abs_path.to_path_buf())
+            })
+            .unwrap()
+    }
+
+    #[gpui::test]
+    async fn test_branch_diff_opens_one_tab_at_base(cx: &mut TestAppContext) {
+        let app_state = init_test(cx);
+        insert_git_repo(&app_state, path!("/project")).await;
+
+        let base = BranchDiffBase::Ref("origin/main".to_string());
+        let paths = vec![path!("/project").to_owned()];
+        assert!(!open_with_branch_diff(paths.clone(), base.clone(), &app_state, cx).await);
+        assert_eq!(branch_diff_tabs(cx), ["Changes since origin/main"]);
+
+        // Asking again shows the open tab rather than adding another one.
+        assert!(!open_with_branch_diff(paths, base, &app_state, cx).await);
+        assert_eq!(branch_diff_tabs(cx), ["Changes since origin/main"]);
+    }
+
+    #[gpui::test]
+    async fn test_branch_diff_shows_the_requested_repository(cx: &mut TestAppContext) {
+        let app_state = init_test(cx);
+        insert_git_repo(&app_state, path!("/a")).await;
+        insert_git_repo(&app_state, path!("/b")).await;
+
+        let base = BranchDiffBase::Ref("main".to_string());
+        let paths = vec![path!("/a").to_owned(), path!("/b").to_owned()];
+        assert!(!open_with_branch_diff(paths, base.clone(), &app_state, cx).await);
+        assert_eq!(
+            active_repo_path(cx).as_deref(),
+            Some(Path::new(path!("/a")))
+        );
+
+        let paths = vec![path!("/b/a.txt").to_owned()];
+        assert!(!open_with_branch_diff(paths, base, &app_state, cx).await);
+        assert_eq!(cx.windows().len(), 1);
+        assert_eq!(
+            active_repo_path(cx).as_deref(),
+            Some(Path::new(path!("/b")))
+        );
+        assert_eq!(
+            branch_diff_tabs(cx),
+            ["Changes since main", "Changes since main"]
+        );
+    }
+
+    #[gpui::test]
+    async fn test_branch_diff_fails_outside_a_repository(cx: &mut TestAppContext) {
+        let app_state = init_test(cx);
+        app_state
+            .fs
+            .as_fake()
+            .insert_tree(path!("/project"), json!({ "a.txt": "A" }))
+            .await;
+
+        let paths = vec![path!("/project").to_owned()];
+        let base = BranchDiffBase::Ref("main".to_string());
+        assert!(open_with_branch_diff(paths, base, &app_state, cx).await);
+        assert!(branch_diff_tabs(cx).is_empty());
+    }
+
+    #[gpui::test]
+    async fn test_branch_diff_rejects_urls_and_opens_cwd_without_paths(cx: &mut TestAppContext) {
+        let app_state = init_test(cx);
+        insert_git_repo(&app_state, path!("/project")).await;
+
+        let mut url_request = make_cli_url_open_request(
+            vec!["file:///project".to_string()],
+            cli::OpenBehavior::AlwaysNew,
+        );
+        if let CliRequest::Open { branch_diff, .. } = &mut url_request {
+            *branch_diff = Some(BranchDiffBase::DefaultBranch);
+        }
+        let (status, _) = run_cli_with_zed_handler(cx, app_state.clone(), url_request, None);
+        assert_eq!(status, 1);
+        assert_eq!(cx.windows().len(), 0);
+
+        let mut cwd_request = make_cli_open_request(vec![], cli::OpenBehavior::AlwaysNew);
+        if let CliRequest::Open {
+            branch_diff, cwd, ..
+        } = &mut cwd_request
+        {
+            *branch_diff = Some(BranchDiffBase::Ref("main".to_string()));
+            *cwd = Some(PathBuf::from(path!("/project")));
+        }
+        let (status, _) = run_cli_with_zed_handler(cx, app_state, cwd_request, None);
+        assert_eq!(status, 0);
+        assert_eq!(branch_diff_tabs(cx), ["Changes since main"]);
+    }
+
     fn make_cli_open_request(paths: Vec<String>, open_behavior: cli::OpenBehavior) -> CliRequest {
         CliRequest::Open {
             paths,
@@ -2862,7 +3060,7 @@ mod tests {
             user_data_dir: None,
             dev_container: false,
             cwd: None,
-            branch_diff_base: None,
+            branch_diff: None,
         }
     }
 
@@ -2882,7 +3080,7 @@ mod tests {
             user_data_dir: None,
             dev_container: false,
             cwd: None,
-            branch_diff_base: None,
+            branch_diff: None,
         }
     }
 
