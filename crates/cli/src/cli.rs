@@ -68,6 +68,8 @@ pub enum CliRequest {
         dev_container: bool,
         #[serde(default)]
         cwd: Option<PathBuf>,
+        #[serde(default)]
+        branch_diff_base: Option<String>,
     },
     SetOpenBehavior {
         behavior: CliBehaviorSetting,

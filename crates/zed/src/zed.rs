@@ -9006,6 +9006,7 @@ mod tests {
             user_data_dir: None,
             dev_container: false,
             cwd: None,
+            branch_diff_base: None,
         }
     }
 

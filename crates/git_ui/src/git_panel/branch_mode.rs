@@ -281,6 +281,22 @@ impl GitPanel {
         }
     }
 
+    pub fn has_active_repository(&self) -> bool {
+        self.active_repository.is_some()
+    }
+
+    /// Lists the changes since `base_ref` and opens their branch diff, as
+    /// picking that base and then "View Diff" would.
+    pub fn show_branch_diff_since(
+        &mut self,
+        base_ref: SharedString,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.show_branch_changes_since(base_ref, window, cx);
+        self.open_branch_diff(None, window, cx);
+    }
+
     fn on_base_picked(
         panel: WeakEntity<GitPanel>,
         request: ShowBranchChangesRequest,

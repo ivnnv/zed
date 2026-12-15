@@ -138,6 +138,10 @@ struct Args {
     /// configuration is found in the project directory.
     #[arg(long)]
     dev_container: bool,
+    /// Show the changes on the current branch since BASE (e.g. `--branch-diff=origin/main`):
+    /// the git panel lists them and a branch diff opens.
+    #[arg(long, value_name = "BASE", require_equals = true)]
+    branch_diff: Option<String>,
     /// Pairs of file paths to diff. Can be specified multiple times.
     /// When directories are provided, recurses into them and shows all changed files in a single multi-diff view.
     #[arg(long, action = clap::ArgAction::Append, num_args = 2, value_names = ["OLD_PATH", "NEW_PATH"], value_hint = clap::ValueHint::AnyPath)]
@@ -689,6 +693,7 @@ fn run() -> Result<()> {
                     user_data_dir: user_data_dir_for_thread,
                     dev_container: args.dev_container,
                     cwd: env::current_dir().ok(),
+                    branch_diff_base: args.branch_diff,
                 };
 
                 tx.send(if args.debug_state {

@@ -15,9 +15,11 @@ use futures::future;
 use futures::{FutureExt, StreamExt};
 use git_ui::multi_diff_view::MultiDiffView;
 use git_ui_core::file_diff_view::FileDiffView;
-use gpui::{App, AsyncApp, Global, TaskExt, WindowHandle};
+use git_ui::git_panel::GitPanel;
+use gpui::{App, AsyncApp, Global, TaskExt, WeakEntity, Window, WindowHandle};
 use onboarding::FIRST_OPEN;
 use onboarding::show_onboarding_view;
+use project_panel::ProjectPanel;
 use recent_projects::{RemoteSettings, navigate_to_positions, open_remote_project};
 use remote::{RemoteConnectionOptions, WslConnectionOptions};
 use settings::Settings;
@@ -31,7 +33,9 @@ use util::debug_panic;
 use util::paths::{PathStyle, PathWithPosition, url_path_to_path};
 use workspace::PathList;
 use workspace::item::ItemHandle;
-use workspace::{AppState, MultiWorkspace, OpenOptions, OpenResult, SerializedWorkspaceLocation};
+use workspace::{
+    AppState, MultiWorkspace, OpenOptions, OpenResult, SerializedWorkspaceLocation, Workspace,
+};
 
 #[derive(Default, Debug)]
 pub struct OpenRequest {
@@ -619,6 +623,7 @@ pub async fn handle_cli_request(
             user_data_dir: _,
             dev_container,
             cwd,
+            branch_diff_base,
         } => {
             if !urls.is_empty() {
                 cx.update(|cx| {
@@ -688,6 +693,7 @@ pub async fn handle_cli_request(
                 app_state.clone(),
                 env,
                 cwd,
+                branch_diff_base,
                 cx,
             )
             .await;
@@ -876,6 +882,7 @@ async fn open_workspaces(
     app_state: Arc<AppState>,
     env: Option<collections::HashMap<String, String>>,
     cwd: Option<PathBuf>,
+    branch_diff_base: Option<String>,
     cx: &mut AsyncApp,
 ) -> Result<()> {
     if paths.is_empty()
@@ -943,6 +950,7 @@ async fn open_workspaces(
                     diff_all,
                     open_options,
                     cwd.clone(),
+                    branch_diff_base.clone(),
                     responses,
                     &app_state,
                     cx,
@@ -982,12 +990,53 @@ async fn open_workspaces(
     Ok(())
 }
 
+/// Panels load, and the git panel finds the repository, only after the window
+/// opens, so this waits for both before showing the changes.
+fn show_branch_changes_on_open(
+    workspace: WeakEntity<Workspace>,
+    base_ref: SharedString,
+    window: &mut Window,
+    cx: &mut App,
+) {
+    window
+        .spawn(cx, async move |cx| {
+            for _ in 0..BRANCH_DIFF_ON_OPEN_ATTEMPTS {
+                let ready_git_panel = workspace.update_in(cx, |workspace, window, cx| {
+                    let git_panel = workspace.panel::<GitPanel>(cx)?;
+                    if !git_panel.read(cx).has_active_repository() {
+                        return None;
+                    }
+                    workspace.open_panel::<ProjectPanel>(window, cx);
+                    workspace.focus_panel::<GitPanel>(window, cx);
+                    Some(git_panel)
+                })?;
+                // Showing the diff reads the workspace, so it can't run inside
+                // the workspace update above.
+                if let Some(git_panel) = ready_git_panel {
+                    git_panel.update_in(cx, |git_panel, window, cx| {
+                        git_panel.show_branch_diff_since(base_ref.clone(), window, cx)
+                    })?;
+                    return anyhow::Ok(());
+                }
+                cx.background_executor()
+                    .timer(BRANCH_DIFF_ON_OPEN_INTERVAL)
+                    .await;
+            }
+            Err(anyhow!("found no git repository to show the changes since {base_ref}"))
+        })
+        .detach_and_log_err(cx);
+}
+
+const BRANCH_DIFF_ON_OPEN_ATTEMPTS: usize = 100;
+const BRANCH_DIFF_ON_OPEN_INTERVAL: Duration = Duration::from_millis(100);
+
 async fn open_local_workspace(
     mut workspace_paths: Vec<String>,
     diff_paths: Vec<[String; 2]>,
     diff_all: bool,
     open_options: workspace::OpenOptions,
     cwd: Option<PathBuf>,
+    branch_diff_base: Option<String>,
     responses: &dyn CliResponseSink,
     app_state: &Arc<AppState>,
     cx: &mut AsyncApp,
@@ -1046,6 +1095,15 @@ async fn open_local_workspace(
             return true;
         }
     };
+
+    if let Some(base_ref) = branch_diff_base {
+        workspace
+            .update(cx, |multi_workspace, window, cx| {
+                let workspace = multi_workspace.workspace().downgrade();
+                show_branch_changes_on_open(workspace, base_ref.into(), window, cx);
+            })
+            .log_err();
+    }
 
     let mut errored = false;
     let mut item_release_futures = Vec::new();
@@ -2049,6 +2107,7 @@ mod tests {
                         ..Default::default()
                     },
                     None,
+                    None,
                     &response_sink,
                     &app_state,
                     &mut cx,
@@ -2260,6 +2319,7 @@ mod tests {
                 ..Default::default()
             },
             Some(PathBuf::from(path!("/root/cwd"))),
+            None,
             &DiscardResponseSink,
             &app_state,
             &mut cx.to_async(),
@@ -2300,6 +2360,7 @@ mod tests {
                     vec![],
                     false,
                     open_options,
+                    None,
                     None,
                     &response_sink,
                     &app_state,
@@ -2372,6 +2433,7 @@ mod tests {
                         false,
                         workspace::OpenOptions::default(),
                         None,
+                        None,
                         &response_sink,
                         &app_state,
                         &mut cx,
@@ -2406,6 +2468,7 @@ mod tests {
                             requesting_window: Some(window_to_replace),
                             ..Default::default()
                         },
+                        None,
                         None,
                         &response_sink,
                         &app_state,
@@ -2554,6 +2617,7 @@ mod tests {
                         false,
                         workspace::OpenOptions::default(),
                         None,
+                        None,
                         &response_sink,
                         &app_state,
                         &mut cx,
@@ -2581,6 +2645,7 @@ mod tests {
                             workspace_matching: workspace::WorkspaceMatching::None, // Force new window
                             ..Default::default()
                         },
+                        None,
                         None,
                         &response_sink,
                         &app_state,
@@ -2628,6 +2693,7 @@ mod tests {
                             workspace_matching: workspace::WorkspaceMatching::MatchSubdirectory, // --add flag
                             ..Default::default()
                         },
+                        None,
                         None,
                         &response_sink,
                         &app_state,
@@ -2694,6 +2760,7 @@ mod tests {
                             ..Default::default()
                         },
                         None,
+                        None,
                         &response_sink,
                         &app_state,
                         &mut cx,
@@ -2750,6 +2817,7 @@ mod tests {
                             ..Default::default()
                         },
                         None,
+                        None,
                         &response_sink,
                         &app_state,
                         &mut cx,
@@ -2794,6 +2862,7 @@ mod tests {
             user_data_dir: None,
             dev_container: false,
             cwd: None,
+            branch_diff_base: None,
         }
     }
 
@@ -2813,6 +2882,7 @@ mod tests {
             user_data_dir: None,
             dev_container: false,
             cwd: None,
+            branch_diff_base: None,
         }
     }
 
